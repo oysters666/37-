@@ -1,0 +1,334 @@
+﻿// =====================================================================
+// 【iOS LightBlue 藍牙型態修正-最終完賽版】ESP32 四驅五路循跡自走車程式
+// 說明：硬體維持「藍綠公紅」接法，最長腳（公）接 3V3。
+// 遙控：支援 iOS LightBlue App 連線（裝置名：NCKU_TEST_99）
+// 狀態：1. 綠燈恆亮 = 車輛安全靜止 / 緊急煞停（STOP）。
+//       2. 紅燈恆亮 = 車輛自主導航移動（GO）。
+// =====================================================================
+
+
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+
+// 藍牙 BLE UUID 定義 (LightBlue 專用通用服務)
+#define SERVICE_UUID        "FFF0"
+#define CHARACTERISTIC_UUID "FFF1"
+
+
+const int VLS_PIN = 15;
+int carState = 0; // 0 = 安全(綠燈), 1 = 導航移動(紅燈), 2 = 暫停煞停(綠燈)
+
+
+// ASL 狀態指示燈 GPIO 接腳
+const int LED_R = 12;
+const int LED_G = 14;
+const int LED_B = 16;
+
+
+// 五路循跡感測器接腳（硬體反裝規格）
+const int SENSOR_L2 = 32; // 晶片左一 (實體右側外)
+const int SENSOR_L1 = 33; // 晶片左二 (實體右側內)
+const int SENSOR_M  = 25; // 中間
+const int SENSOR_R1 = 26; // 晶片右二 (實體左側內)
+const int SENSOR_R2 = 5;  // 晶片右一 (實體左側外)
+
+
+// 馬達控制接腳
+const int MOTOR_LF_IN1 = 4;   const int MOTOR_LF_IN2 = 18;  
+const int MOTOR_RF_IN3 = 13;  const int MOTOR_RF_IN4 = 2;  
+const int MOTOR_LB_IN1 = 21;  const int MOTOR_LB_IN2 = 22;
+const int MOTOR_RB_IN3 = 23;  const int MOTOR_RB_IN4 = 19;
+
+
+// =====================================================================
+// 🏎️ 終極速度與時間參數控制台（可在這裡自由修改各輪速度，範圍：0 ~ 255）
+// =====================================================================
+const int CRUISE_SPEED    = 255; // 直行時的速度
+const int ALL_BLACK_SPEED = 180; // 五燈全黑時的推進速度
+const int BACK_SPEED      = 150; // 全亮白底時的倒車速度
+const int TURN_DELAY      = 0;   // 觸發大轉彎後的強制甩尾定格時間 (毫秒)
+
+
+// 🍃 【45度緩彎時】速度參數配置（內圍慢、外圍快，皆前進）
+const int GENTLE_OUT_SPEED = 255; // 緩彎外側輪速度 (維持高速前進)
+const int GENTLE_IN_SPEED  = 235; // 緩彎內側輪速度 (差速滑行)
+
+
+// 👈 【90度急彎時】原版高速甩尾速度配置
+const int TL_RF_SPEED = 220; const int TL_RB_SPEED = 220; const int TL_LF_SPEED = 220; const int TL_LB_SPEED = 220;  
+const int TR_LF_SPEED = 220; const int TR_LB_SPEED = 220; const int TR_RF_SPEED = 220; const int TR_RB_SPEED = 220
+;  
+// =====================================================================
+
+
+const int BLACK_LINE = LOW;  
+const int WHITE_BASE = HIGH;  
+
+
+// 提前宣告功能函式
+void stopCar();
+void setASL_Green();
+void setASL_Red();
+
+
+// 藍牙伺服器回呼函式類別：負責接收 iOS LightBlue 發來的控制訊號
+class MyCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+      // ★ 修正處：改用 Arduino 的 String 型態接收，徹底解決轉型錯誤！
+      String value = pCharacteristic->getValue();
+      if (value.length() > 0) {
+        char cmd = value[0];
+        Serial.print("【藍牙收到指令】: ");
+        Serial.println((int)cmd);
+
+
+        // LightBlue 發送 01 (或字元 '1') -> 出發 GO
+        if (cmd == 1 || cmd == '1') {
+          carState = 1;
+          setASL_Red();
+          Serial.println(" -> 藍牙啟動：進入導航跑動模式！");
+        }
+        // LightBlue 發送 00 (或字元 '0') -> 煞停 STOP
+        else if (cmd == 0 || cmd == '0') {
+          carState = 0;
+          stopCar();
+          setASL_Green();
+          Serial.println(" -> 藍牙終止：全車煞停鎖死！");
+        }
+      }
+    }
+};
+
+
+void setup() {
+  Serial.begin(115200);
+
+
+  // 初始化實體 VLS 按鈕 (保留雙軌控制)
+  pinMode(VLS_PIN, INPUT_PULLUP);
+ 
+  // 初始化 ASL 燈號接腳
+  pinMode(LED_R, OUTPUT); pinMode(LED_G, OUTPUT); pinMode(LED_B, OUTPUT);
+
+
+  // 初始化感測器
+  pinMode(SENSOR_L2, INPUT); pinMode(SENSOR_L1, INPUT); pinMode(SENSOR_M,  INPUT);
+  pinMode(SENSOR_R1, INPUT); pinMode(SENSOR_R2, INPUT);
+
+
+  // 初始化馬達接腳
+  pinMode(MOTOR_LF_IN1, OUTPUT); pinMode(MOTOR_LF_IN2, OUTPUT);
+  pinMode(MOTOR_RF_IN3, OUTPUT); pinMode(MOTOR_RF_IN4, OUTPUT);
+  pinMode(MOTOR_LB_IN1, OUTPUT); pinMode(MOTOR_LB_IN2, OUTPUT);
+  pinMode(MOTOR_RB_IN3, OUTPUT); pinMode(MOTOR_RB_IN4, OUTPUT);
+
+
+  // 啟動 ESP32 核心藍牙 BLE 系統
+  BLEDevice::init("NCKU_TEST_99");
+  BLEServer *pServer = BLEDevice::createServer();
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+ 
+  BLECharacteristic *pCharacteristic = pService->createCharacteristic(
+                                         CHARACTERISTIC_UUID,
+                                         BLECharacteristic::PROPERTY_READ |
+                                         BLECharacteristic::PROPERTY_WRITE
+                                       );
+
+
+  pCharacteristic->setCallbacks(new MyCallbacks());
+  pCharacteristic->addDescriptor(new BLE2902());
+  pService->start();
+ 
+  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
+  pAdvertising->setMinPreferred(0x06);  
+  pAdvertising->setMinPreferred(0x12);
+  BLEDevice::startAdvertising();
+
+
+  stopCar();
+  setASL_Green(); // 開機預設安全停止，亮綠燈
+  Serial.println("【NCKU_TEST_99 藍牙終極版】編譯成功，等待連線！");
+}
+
+
+void loop() {
+  // -------------------------------------------------------------------
+  // 🏁 軌道 1：實體 VLS 按鈕切換狀態機
+  // -------------------------------------------------------------------
+  if (digitalRead(VLS_PIN) == LOW) {
+    delay(50); // 防彈跳
+    if (digitalRead(VLS_PIN) == LOW) {
+      carState = (carState + 1) % 3;
+     
+      if (carState == 0)      { stopCar(); setASL_Green(); }
+      else if (carState == 1) { setASL_Red(); }
+      else if (carState == 2) { stopCar(); setASL_Green(); }
+     
+      while(digitalRead(VLS_PIN) == LOW) {
+        if (carState != 1) stopCar();
+        delay(10);
+      }
+    }
+  }
+
+
+  // -------------------------------------------------------------------
+  // 🏎️ 狀態檢查機制：非跑動模式一律跳出
+  // -------------------------------------------------------------------
+  if (carState == 0 || carState == 2) {
+    stopCar();      
+    setASL_Green();
+    return;        
+  }
+
+
+  // 🔥 進入導航移動狀態：紅燈恆亮（GO）
+  setASL_Red();
+ 
+  // 讀取感測器數據
+  int l2 = digitalRead(SENSOR_L2);
+  int l1 = digitalRead(SENSOR_L1);
+  int m  = digitalRead(SENSOR_M);  
+  int r1 = digitalRead(SENSOR_R1);
+  int r2 = digitalRead(SENSOR_R2);
+
+
+  // -------------------------------------------------------------------
+  // 🏎️ 核心循跡控制邏輯（直道優先級最穩完賽版）
+  // -------------------------------------------------------------------
+ 
+  // 五燈全黑
+  if (l2 == BLACK_LINE && l1 == BLACK_LINE && m == BLACK_LINE && r1 == BLACK_LINE && r2 == BLACK_LINE) {
+    moveForwardSlow();
+  }
+  // 五燈全白
+  else if (l2 == WHITE_BASE && l1 == WHITE_BASE && m == WHITE_BASE && r1 == WHITE_BASE && r2 == WHITE_BASE) {
+    moveBackwardSlow();
+  }
+ 
+  // 🔥【最高優先級 1：90度大急彎判定】兩顆燈一起暗 -> 原地甩尾
+  else if (l2 == BLACK_LINE && l1 == BLACK_LINE) {
+    turnRight90();
+    delay(TURN_DELAY);
+  }
+  else if (r2 == BLACK_LINE && r1 == BLACK_LINE) {
+    turnLeft90();  
+    delay(TURN_DELAY);
+  }
+ 
+  // ⚡【★最高優先直行★】只要中間有踩到線，大腦強制四輪滿速直行！
+  else if (m == BLACK_LINE) {
+    moveForward();
+  }
+ 
+  // 🍃【次要優先級：45度緩彎判定】中間完全脫線，單側內燈暗 -> 差速滑行修正
+  else if (l1 == BLACK_LINE && l2 == WHITE_BASE) {
+    turnRight45();
+  }
+  else if (r1 == BLACK_LINE && r2 == WHITE_BASE) {
+    turnLeft45();  
+  }
+ 
+  else {
+    moveForward();
+  }
+
+
+  delay(1);
+}
+
+
+// =====================================================================
+// 💡 ASL 燈光控制功能函式組（共陽極：LOW 為亮，HIGH 為暗）
+// =====================================================================
+void setASL_Red() {
+  digitalWrite(LED_R, LOW);  
+  digitalWrite(LED_G, HIGH);
+  digitalWrite(LED_B, HIGH);  
+}
+
+
+void setASL_Green() {
+  digitalWrite(LED_R, HIGH);  
+  digitalWrite(LED_G, LOW);  
+  digitalWrite(LED_B, HIGH);  
+}
+
+
+void setASL_Blue() {
+  digitalWrite(LED_R, HIGH);
+  digitalWrite(LED_G, HIGH);
+  digitalWrite(LED_B, LOW);  
+}
+
+
+// =====================================================================
+// 🤖 馬達控制功能函式組
+// =====================================================================
+void moveForward() {
+  analogWrite(MOTOR_LF_IN1, 0);            analogWrite(MOTOR_LF_IN2, CRUISE_SPEED);
+  analogWrite(MOTOR_RF_IN3, CRUISE_SPEED); analogWrite(MOTOR_RF_IN4, 0);          
+  analogWrite(MOTOR_LB_IN1, 0);            analogWrite(MOTOR_LB_IN2, CRUISE_SPEED);
+  analogWrite(MOTOR_RB_IN3, CRUISE_SPEED); analogWrite(MOTOR_RB_IN4, 0);          
+}
+
+
+void moveForwardSlow() {
+  analogWrite(MOTOR_LF_IN1, 0);               analogWrite(MOTOR_LF_IN2, ALL_BLACK_SPEED);
+  analogWrite(MOTOR_RF_IN3, ALL_BLACK_SPEED); analogWrite(MOTOR_RF_IN4, 0);          
+  analogWrite(MOTOR_LB_IN1, 0);               analogWrite(MOTOR_LB_IN2, ALL_BLACK_SPEED);
+  analogWrite(MOTOR_RB_IN3, ALL_BLACK_SPEED); analogWrite(MOTOR_RB_IN4, 0);          
+}
+
+
+void moveBackwardSlow() {
+  analogWrite(MOTOR_LF_IN1, BACK_SPEED); analogWrite(MOTOR_LF_IN2, 0);          
+  analogWrite(MOTOR_RF_IN3, 0);          analogWrite(MOTOR_RF_IN4, BACK_SPEED);  
+  analogWrite(MOTOR_LB_IN1, BACK_SPEED); analogWrite(MOTOR_LB_IN2, 0);          
+  analogWrite(MOTOR_RB_IN3, 0);          analogWrite(MOTOR_RB_IN4, BACK_SPEED);  
+}
+
+
+void turnLeft45() {
+  analogWrite(MOTOR_LF_IN1, 0);               analogWrite(MOTOR_LF_IN2, GENTLE_IN_SPEED);  
+  analogWrite(MOTOR_RF_IN3, GENTLE_OUT_SPEED); analogWrite(MOTOR_RF_IN4, 0);                
+  analogWrite(MOTOR_LB_IN1, 0);               analogWrite(MOTOR_LB_IN2, GENTLE_IN_SPEED);  
+  analogWrite(MOTOR_RB_IN3, GENTLE_OUT_SPEED); analogWrite(MOTOR_RB_IN4, 0);                
+}
+
+
+void turnRight45() {
+  analogWrite(MOTOR_LF_IN1, 0);                analogWrite(MOTOR_LF_IN2, GENTLE_OUT_SPEED);
+  analogWrite(MOTOR_RF_IN3, GENTLE_IN_SPEED);  analogWrite(MOTOR_RF_IN4, 0);                
+  analogWrite(MOTOR_LB_IN1, 0);                analogWrite(MOTOR_LB_IN2, GENTLE_OUT_SPEED);
+  analogWrite(MOTOR_RB_IN3, GENTLE_IN_SPEED);  analogWrite(MOTOR_RB_IN4, 0);                
+}
+
+
+void turnLeft90() {
+  analogWrite(MOTOR_LF_IN1, TL_LF_SPEED);  analogWrite(MOTOR_LF_IN2, 0);            
+  analogWrite(MOTOR_RF_IN3, TL_RF_SPEED);  analogWrite(MOTOR_RF_IN4, 0);            
+  analogWrite(MOTOR_LB_IN1, TL_LB_SPEED);  analogWrite(MOTOR_LB_IN2, 0);            
+  analogWrite(MOTOR_RB_IN3, TL_RB_SPEED);  analogWrite(MOTOR_RB_IN4, 0);            
+}
+
+
+void turnRight90() {
+  analogWrite(MOTOR_LF_IN1, 0);            analogWrite(MOTOR_LF_IN2, TR_LF_SPEED);  
+  analogWrite(MOTOR_RF_IN3, 0);            analogWrite(MOTOR_RF_IN4, TR_RF_SPEED);  
+  analogWrite(MOTOR_LB_IN1, 0);            analogWrite(MOTOR_LB_IN2, TR_LB_SPEED);  
+  analogWrite(MOTOR_RB_IN3, 0);            analogWrite(MOTOR_RB_IN4, TR_RB_SPEED);  
+}
+
+
+void stopCar() {
+  analogWrite(MOTOR_LF_IN1, 0); analogWrite(MOTOR_LF_IN2, 0);
+  analogWrite(MOTOR_RF_IN3, 0); analogWrite(MOTOR_RF_IN4, 0);
+  analogWrite(MOTOR_LB_IN1, 0); analogWrite(MOTOR_LB_IN2, 0);
+  analogWrite(MOTOR_RB_IN3, 0); analogWrite(MOTOR_RB_IN4, 0);
+}
